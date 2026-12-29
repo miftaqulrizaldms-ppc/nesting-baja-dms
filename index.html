@@ -2319,6 +2319,34 @@
       return ['L', 'PL', 'WF', 'IWF', 'H', 'HB', 'HBEAM', 'RB', 'FB', 'PI', 'SHS', 'RHS', 'EXP', 'CHK', 'ANGLE', 'SIKU', 'PLATE', 'PLAT', 'PIPE', 'PIPA', 'EXPANDED', 'CHECKERED', 'BORDES', 'ROUNDBAR', 'FLATBAR'].includes(s);
     }
 
+    function parseSmartNumber(val) {
+      if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+      let s = String(val ?? '').trim().replace(/\s+/g, '');
+      if (!s) return 0;
+      // Strip non-numeric except digits, dot, comma, minus
+      s = s.replace(/[^\d.,-]/g, '');
+      if (!s) return 0;
+      const hasComma = s.includes(',');
+      const hasDot = s.includes('.');
+      if (hasComma && hasDot) {
+        // Decide decimal separator by which appears last
+        if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+          s = s.replace(/\./g, '').replace(',', '.'); // ID format: 1.234,56
+        } else {
+          s = s.replace(/,/g, ''); // EN format: 1,234.56
+        }
+      } else if (hasComma) {
+        // Single comma with exactly 3 trailing digits = thousands separator (e.g. 1,265)
+        if (/^-?\d{1,3}(,\d{3})+$/.test(s)) s = s.replace(/,/g, '');
+        else s = s.replace(',', '.');
+      } else if (hasDot) {
+        // Multiple dots or exact thousands pattern (e.g. 1.265.000)
+        if (/^-?\d{1,3}(\.\d{3}){2,}$/.test(s)) s = s.replace(/\./g, '');
+      }
+      const n = Number(s);
+      return Number.isFinite(n) ? n : 0;
+    }
+
     function detectDMSColumns(rows) {
       // 1. Find header row containing MARKING + (PROFILE or LENGTH or QTY)
       let hdrRowIdx = -1;
@@ -2383,8 +2411,40 @@
       if (foundTotWt !== -1) cfg.wtCol = foundTotWt;
       else if (foundWt !== -1) cfg.wtCol = foundWt;
 
-      // 2. Verify/refine profCol against actual data rows (handles shifted sheets like deleted column A)
+      // 2. First priority: lock strictly to exact DMS standard (D=3, F-H=5..7, I=8..P=15, L=11, Q=16, R=17, S=18)
+      // if column I (idx 8) already contains real profile codes! This prevents false header-shift mistakes.
       const dataStart = hdrRowIdx + 1;
+      let stdIHits = 0;
+      let stdSample = 0;
+      for (let i = dataStart; i < rows.length && stdSample < 30; i++) {
+        const r = rows[i] || [];
+        if (r.length < 18) continue;
+        const tokI = cleanCell(r[8]).toUpperCase();
+        const lenQ = parseSmartNumber(r[16]);
+        const qtyR = parseSmartNumber(r[17]);
+        if (tokI && (isKnownProfileToken(tokI) || /^M\d+/i.test(tokI))) {
+          stdSample++;
+          if (qtyR > 0 && (lenQ > 0 || /^M\d+/i.test(tokI))) stdIHits++;
+        }
+      }
+      if (stdIHits >= 2) {
+        return {
+          hdrRowIdx,
+          descCol: 2,
+          matCol: 3,
+          markStart: 5,
+          markEnd: 7,
+          profCol: 8,
+          dimEnd: 15,
+          lenCol: 16,
+          qtyCol: 17,
+          wtCol: 18,
+          noteStart: 20,
+          shiftDetected: 0
+        };
+      }
+
+      // 3. Fallback: verify/refine profCol against actual data rows (handles truly shifted sheets)
       const sampleScores = {};
       const offsets = [-2, -1, 0, 1, 2];
       offsets.forEach(d => { sampleScores[d] = 0; });
@@ -2460,7 +2520,7 @@
         const noteAll = noteParts.join(' ').trim();
         const isBolt = profI.startsWith('M') || desc.includes('BOLT') || desc.includes('NUT') || /\b(BOLT|NUT|SW|RW)\b/i.test(`${desc} ${noteAll}`);
         if (!isBolt) continue;
-        const qty = parseInt(String(r[c.qtyCol] || '').replace(/[^\d-]/g, ''), 10) || 0;
+        const qty = Math.round(parseSmartNumber(r[c.qtyCol]));
         if (qty <= 0) continue;
         const specMtl = cleanCell(r[c.matCol]) || '8.8';
         const dimParts = [];
@@ -2469,8 +2529,8 @@
           if (dv) dimParts.push(dv);
         }
         const dim = dimParts.join('');
-        const weight = Number(String(r[c.wtCol] || '').replace(',', '.')) || 0;
-        const boltLen = Number(String(r[c.lenCol] || '').replace(',', '.')) || 0;
+        const weight = parseSmartNumber(r[c.wtCol]);
+        const boltLen = parseSmartNumber(r[c.lenCol]);
         const category = desc || (profI.startsWith('M') && boltLen > 300 ? 'ANGKUR' : 'BOLT-NUT-HDG');
         bolts.push({
           id: state.nextId++,
@@ -2510,8 +2570,8 @@
         if (!isKnownProfileToken(profCodeRaw)) continue; // never coerce random numbers into 'L'
         const profile = normalizeProfileCode(profCodeRaw);
 
-        const length = Number(String(r[c.lenCol] || '').replace(',', '.')) || 0;
-        const qty = parseInt(String(r[c.qtyCol] || '').replace(/[^\d]/g, ''), 10) || 0;
+        const length = parseSmartNumber(r[c.lenCol]);
+        const qty = Math.round(parseSmartNumber(r[c.qtyCol]));
         if (length <= 0 || qty <= 0) continue; // skip bolt / total rows
 
         let spec = '';
@@ -2520,8 +2580,8 @@
         if (profile === 'PL' || profile === 'EXP' || profile === 'CHK') {
           const thkRaw = cleanCell(r[c.profCol + 1]);
           spec = [profCodeRaw, thkRaw, mat].filter(Boolean).join(' ');
-          width = Number(String(r[c.profCol + 3] || '').replace(',', '.')) || 0;
-          thickness = Number(String(thkRaw || '').replace(',', '.')) || 0;
+          width = parseSmartNumber(r[c.profCol + 3]);
+          thickness = parseSmartNumber(thkRaw);
         } else {
           const dimParts = [];
           for (let di = c.profCol; di <= c.dimEnd; di++) {
@@ -2531,7 +2591,7 @@
           spec = [dimParts.join(''), mat].filter(Boolean).join(' ');
         }
 
-        const totalWeightRow = Number(String(r[c.wtCol] || '').replace(',', '.')) || 0;
+        const totalWeightRow = parseSmartNumber(r[c.wtCol]);
         const unitWeight = totalWeightRow > 0 ? Number((totalWeightRow / qty).toFixed(4)) : 0;
 
         parsed.push({
@@ -2748,10 +2808,46 @@
       hdrChk.checked = visibleRows.length > 0 && visibleRows.every(r => importStage.selectedIds.has(r.id));
     }
 
+    function sheetToAlignedRows(sheet) {
+      if (!sheet || !sheet['!ref']) return [];
+      const ref = XLSX.utils.decode_range(sheet['!ref']);
+      // ALWAYS anchor at A1 (r=0, c=0) so col 3=D, 5=F, 8=I, 11=L, 16=Q, 17=R, 18=S, 21=V!
+      const maxR = ref.e.r;
+      const maxC = Math.max(ref.e.c, 22);
+      const rows = [];
+      for (let r = 0; r <= maxR; r++) {
+        const row = new Array(maxC + 1).fill('');
+        for (let c = 0; c <= maxC; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          const cell = sheet[addr];
+          if (!cell) continue;
+          if (cell.t === 'n' && typeof cell.v === 'number') {
+            row[c] = cell.v; // keep raw number to avoid comma/dot format corruption
+          } else if (cell.v !== undefined && cell.v !== null) {
+            row[c] = cell.w !== undefined ? String(cell.w).trim() : String(cell.v).trim();
+          }
+        }
+        rows.push(row);
+      }
+      // Propagate ONLY vertical merges (same column) for material/marking/profile columns (0..8)
+      const merges = sheet['!merges'] || [];
+      for (const m of merges) {
+        if (m.s.c === m.e.c && m.s.r < m.e.r && m.s.c <= 8) {
+          const topVal = rows[m.s.r] ? rows[m.s.r][m.s.c] : '';
+          if (topVal !== '' && topVal !== undefined) {
+            for (let rr = m.s.r + 1; rr <= Math.min(m.e.r, maxR); rr++) {
+              if (rows[rr][m.s.c] === '') rows[rr][m.s.c] = topVal;
+            }
+          }
+        }
+      }
+      return rows;
+    }
+
     function readSelectedWorkbookSheet(sheetName) {
       if (!importStage.workbook) return;
       const sheet = importStage.workbook.Sheets[sheetName];
-      const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+      const rows = sheetToAlignedRows(sheet);
       stageImportedRows(rows, `${importStage.fileName} [${sheetName}]`, sheet);
     }
 
